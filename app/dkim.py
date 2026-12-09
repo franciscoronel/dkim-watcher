@@ -3,8 +3,7 @@
 import os
 import dns.resolver
 import time
-from datetime import datetime
-from models import SessionLocal, DKIMRecord, DKIMSelector
+from models import SessionLocal, DKIMRecord, DKIMSelector, utcnow_naive
 import re
 import base64
 
@@ -36,7 +35,7 @@ def get_key_length(txt_record: str) -> int | None:
     if not txt_record:
         return None
     # Grab everything after p= (handles split TXT records with quotes/spaces)
-    match = re.search(r'p=\s*(.+)', txt_record)
+    match = re.search(r'p=\s*([A-Za-z0-9+/=]+)', txt_record)
     if not match:
         return None
     # Strip everything except base64 characters
@@ -100,17 +99,19 @@ def compare_and_update():
                     selector=selector,
                     txt=new_txt,
                     key_length=key_length,
-                    last_checked=datetime.utcnow(),
-                    changed_at=datetime.utcnow() if new_txt else None,
+                    last_checked=utcnow_naive(),
+                    changed_at=utcnow_naive() if new_txt else None,
                     unchanged_for=0,
-                    changed=bool(new_txt),
+                    # A brand-new record is not a "change": changed=False so a
+                    # freshly added healthy selector reads as OK, not Changed.
+                    changed=False,
                 )
                 db.add(rec)
             else:
-                rec.last_checked = datetime.utcnow()
+                rec.last_checked = utcnow_naive()
                 if new_txt != rec.txt:
                     rec.changed = True
-                    rec.changed_at = datetime.utcnow()
+                    rec.changed_at = utcnow_naive()
                     rec.unchanged_for = 0
                     rec.txt = new_txt
                     rec.key_length = key_length

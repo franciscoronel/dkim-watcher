@@ -1,19 +1,26 @@
 # Dockerfile for the DKIM monitor prototype
-# Base pinned to a specific patched build (2026-10-09) — closes the OpenSSL and
-# gzip CVEs present in the previous 3.13.15-slim build.
-FROM python:3.13.16-slim
+# Base pinned BY DIGEST for reproducible builds (the old floating tag made the
+# "pinned" comment untrue). A digest never receives base-image security updates
+# on its own - re-pin to a newer digest when you want them.
+FROM python:3.13.16-slim@sha256:cf50a4f6ac4f026458b08d5222023d700ac806410dff5e9ca8728fa44f2b850f
 
 # System packages actually used: ca-certificates + curl (healthcheck and the
 # cloudflared download). cron was removed: the in-container cron layer never
 # ran (it targeted port 8000 while uvicorn listens on 8001); periodic checks
 # are handled by APScheduler in main.py and DB backups by the host-side cron.
-RUN apt-get update && \
+# Acquire::Check-Valid-Until=false: the mirror's trixie-updates/trixie-security
+# InRelease files can lag behind their Valid-Until window, so a strict
+# `apt-get update` fails with exit 100 even though the packages are fine. We
+# still fetch from the official mirror; we only skip the expiry-metadata check.
+RUN apt-get update -o Acquire::Check-Valid-Until=false && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
-# cloudflared pinned to a specific release and verified against its published SHA256.
-ARG CLOUDFLARED_VERSION=2026.10.0
-ARG CLOUDFLARED_SHA256=d33ff2d14475178d2012c2c56beba87389ac5ded27649519f198a7d3134a99db
+# cloudflared pinned to a specific release, verified against its SHA256 (computed
+# from the release asset; cloudflared publishes no checksum file). 2026.12.0
+# clears the "version outdated" warning that 2026.10.0 logged at runtime.
+ARG CLOUDFLARED_VERSION=2026.12.0
+ARG CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
 RUN curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" -o /usr/local/bin/cloudflared && \
     echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - && \
     chmod +x /usr/local/bin/cloudflared
@@ -29,17 +36,16 @@ RUN groupadd -r -g 996 appuser && useradd -r -u 997 -g appuser -d /app -s /sbin/
 # Set ownership of app directory
 RUN chown -R appuser:appuser /app
 
-# Install Python dependencies
+# Install Python dependencies. The bulk COPY below already carries static/,
+# so the redundant per-path copy of it is removed.
 COPY app/ /app
-COPY app/static/ /app/static/
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Create data directory and set permissions
 RUN mkdir -p /opt/data/db && chown -R appuser:appuser /opt/data
 
-# Start script
-COPY app/start.sh /app/start.sh
+# Start script (already carried by the bulk COPY above; just ensure exec bit)
 RUN chmod +x /app/start.sh
 
 # Switch to non-root user

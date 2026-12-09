@@ -26,7 +26,10 @@
     <main>
       <div class="toolbar">
         <button id="manual-check" class="btn btn-secondary"><span class="icon" aria-hidden="true" style="--icon-start: var(--icon-check)"></span>Run DKIM Check</button>
+        <button id="refresh" class="btn btn-secondary"><span class="icon" aria-hidden="true" style="--icon-start: var(--icon-refresh)"></span>Refresh</button>
         <button id="export-csv" class="btn btn-secondary"><span class="icon" aria-hidden="true" style="--icon-start: var(--icon-download)"></span>Export CSV</button>
+        <label class="auto-refresh"><input type="checkbox" id="auto-refresh-toggle"> Auto-refresh</label>
+        <span id="freshness" class="freshness"></span>
       </div>
 
       <p id="status" role="status" aria-live="polite"></p>
@@ -54,7 +57,7 @@
               <th scope="col" class="sortable" data-sort-col="0"><button type="button" title="Sort by domain">Domain</button></th>
               <th scope="col">Selector</th>
               <th scope="col">TXT Record</th>
-              <th scope="col">Last Checked</th>
+              <th scope="col" class="sortable" data-sort-col="3"><button type="button" title="Sort by last checked (recency)">Last Checked</button></th>
               <th scope="col" class="sortable" data-sort-col="4"><button type="button" title="Sort by days unchanged">Unchanged For</button></th>
               <th scope="col" class="sortable" data-sort-col="5"><button type="button" title="Sort by key length">Key Length</button></th>
               <th scope="col">Actions</th>
@@ -129,15 +132,23 @@
 
       const rows = Array.from(tbody.rows);
       rows.sort((a, b) => {
-        const aText = a.cells[n].textContent.trim();
-        const bText = b.cells[n].textContent.trim();
-        const aNum = getNum(aText);
-        const bNum = getNum(bText);
+        // A cell carrying data-sortTs (Last Checked) sorts chronologically by
+        // its raw ISO value; everything else falls back to number/text compare.
+        const aTs = a.cells[n].dataset.sortTs;
+        const bTs = b.cells[n].dataset.sortTs;
         let cmp;
-        if (!isNaN(aNum) && !isNaN(bNum)) {
-          cmp = aNum - bNum;
+        if (aTs !== undefined && bTs !== undefined && aTs !== '' && bTs !== '') {
+          cmp = Date.parse(aTs) - Date.parse(bTs);
         } else {
-          cmp = aText.localeCompare(bText);
+          const aText = a.cells[n].textContent.trim();
+          const bText = b.cells[n].textContent.trim();
+          const aNum = getNum(aText);
+          const bNum = getNum(bText);
+          if (!isNaN(aNum) && !isNaN(bNum)) {
+            cmp = aNum - bNum;
+          } else {
+            cmp = aText.localeCompare(bText);
+          }
         }
         if (cmp === 0 && n === 0) {
           cmp = a.cells[1].textContent.trim().localeCompare(b.cells[1].textContent.trim());
@@ -166,14 +177,29 @@
       requestAnimationFrame(() => { el.textContent = msg; });
     }
 
+    // Defensive server-time parse for the Last Checked cell + freshness line.
+    // The API returns naive-UTC ISO strings; no seconds (the meridiem wrapped
+    // to a second line at the measured column width).
+    function formatChecked(s) {
+      if (!s) return '';
+      const d = new Date(s);
+      if (isNaN(d)) return String(s);
+      return d.toLocaleString(undefined, {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: 'numeric', minute: '2-digit',
+      });
+    }
+
     async function load() {
       // Load data
       try {
         const res = await fetch('/dkim?t=' + Date.now());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         const tbody = document.querySelector('#table tbody');
-        // legacy-scan fix: replaceChildren() instead of innerHTML = ''
-        tbody.replaceChildren();
+        // Build into a fragment and swap only on success, so a failed fetch
+        // leaves the previously rendered rows intact (Refresh is the retry).
+        const frag = document.createDocumentFragment();
 
         // Update record count
         const countEl = document.getElementById('record-count');
@@ -189,7 +215,10 @@
           td.colSpan = 7;
           td.textContent = 'No selector records yet — add one to start monitoring.';
           tr.appendChild(td);
-          tbody.appendChild(tr);
+          frag.appendChild(tr);
+          tbody.replaceChildren(frag);
+          const freshEl = document.getElementById('freshness');
+          if (freshEl) freshEl.textContent = '';
           return;
         }
 
@@ -249,12 +278,9 @@
           tr.appendChild(tdTxt);
 
           const tdChecked = cell();
-          // No seconds: "11/24/2026, 2:00:00 AM" measured 163px vs 167px
-          // content width — the meridiem wrapped to a second line.
-          tdChecked.textContent = new Date(r.last_checked).toLocaleString(undefined, {
-            year: 'numeric', month: '2-digit', day: '2-digit',
-            hour: 'numeric', minute: '2-digit',
-          });
+          tdChecked.textContent = formatChecked(r.last_checked);
+          // Raw ISO carried for chronological sorting (see applySort).
+          if (r.last_checked) tdChecked.dataset.sortTs = r.last_checked;
           tr.appendChild(tdChecked);
 
           const tdUnchanged = cell();
@@ -283,15 +309,31 @@
           const LABELS = ['Domain', 'Selector', 'DKIM TXT', 'Last Checked', 'Unchanged For', 'Key Length', 'Actions'];
           Array.from(tr.cells).forEach((c, i) => c.setAttribute('data-label', LABELS[i] || ''));
 
-          tbody.appendChild(tr);
+          frag.appendChild(tr);
         });
+
+        // Swap in the new rows only after a successful build.
+        tbody.replaceChildren(frag);
+
+        // Freshness: newest last_checked across the loaded rows (ISO strings
+        // sort lexicographically = chronologically).
+        const freshEl = document.getElementById('freshness');
+        if (freshEl) {
+          const times = data.map(r => r.last_checked).filter(Boolean);
+          if (times.length) {
+            times.sort();
+            freshEl.textContent = `Data as of ${formatChecked(times[times.length - 1])}`;
+          } else {
+            freshEl.textContent = '';
+          }
+        }
 
         // Re-apply the user's current sort to the freshly loaded rows so the
         // arrow and the row order stay consistent after a refresh.
         applySort();
       } catch (err) {
         console.error('Failed to load DKIM records:', err);
-        announce('Failed to load DKIM records.');
+        announce('Failed to load DKIM records — showing the last good data. Hit Refresh to retry.');
       }
     }
 
@@ -451,7 +493,22 @@
       editDialog.close('cancel');
     });
 
-    // Run DKIM check on demand — busy state conveyed with aria-busy + spinner
+    // Poll the background sweep until it finishes (the POST returns at once).
+    async function waitForSweep(maxTries = 40) {
+      for (let i = 0; i < maxTries; i++) {
+        await new Promise(r => setTimeout(r, 5000));
+        try {
+          const res = await fetch('/dkim/check/status');
+          const s = await res.json();
+          if (!s.running) return true;
+        } catch (e) { /* transient; keep polling */ }
+      }
+      return false;
+    }
+
+    // Run DKIM check on demand. The sweep runs in the background, so this only
+    // queues it; we poll /dkim/check/status for completion. Busy state is
+    // conveyed with aria-busy + spinner.
     document.getElementById('manual-check').addEventListener('click', async () => {
       const btn = document.getElementById('manual-check');
       btn.disabled = true;
@@ -459,17 +516,39 @@
       try {
         const res = await fetch('/dkim/check', { method: 'POST' });
         const data = await res.json();
-        // /dkim/check answers {status:'checked',time} OR {status:'rate_limited',message}
-        const msg = data.status === 'rate_limited'
-          ? `Check rate-limited: ${data.message}`
-          : `DKIM check complete (${data.time ? new Date(data.time + 'Z').toLocaleString() : 'n/a'}).`;
-        announce(msg);
+        if (data.status === 'rate_limited' || data.status === 'already_running') {
+          const label = data.status === 'rate_limited' ? 'Check rate-limited' : 'Check already running';
+          announce(`${label}: ${data.message}`);
+          load();
+          return;
+        }
+        // 'queued': background sweep started; poll until done.
+        announce('DKIM check queued — running in the background (about a minute).');
+        const done = await waitForSweep();
+        announce(done ? 'DKIM check complete.' : 'DKIM check still running — refresh to see results.');
         load();
       } catch (err) {
         announce('DKIM check failed.');
       } finally {
         btn.disabled = false;
         btn.removeAttribute('aria-busy');
+      }
+    });
+
+    // Plain Refresh (distinct from Run DKIM Check): re-fetch the table only.
+    document.getElementById('refresh').addEventListener('click', () => { load(); });
+
+    // Optional auto-refresh: reload the table every 30s while checked.
+    let autoRefreshTimer = null;
+    const autoToggle = document.getElementById('auto-refresh-toggle');
+    autoToggle.addEventListener('change', () => {
+      if (autoToggle.checked) {
+        autoRefreshTimer = setInterval(load, 30000);
+        announce('Auto-refresh on (every 30 seconds).');
+      } else {
+        clearInterval(autoRefreshTimer);
+        autoRefreshTimer = null;
+        announce('Auto-refresh off.');
       }
     });
 
@@ -480,6 +559,7 @@
       btn.setAttribute('aria-busy', 'true');
       try {
         const res = await fetch('/dkim/export/csv');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const blob = await res.blob();
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');

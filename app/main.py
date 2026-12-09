@@ -1,14 +1,17 @@
 from contextlib import asynccontextmanager
-from datetime import datetime
+from collections import deque
 import os
 import re
+import threading
+import time
+import unicodedata
 from fastapi import FastAPI, Depends, Form, Request, UploadFile, File
 from typing import Optional
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from models import init_db, SessionLocal, DKIMRecord, DKIMSelector
+from models import init_db, SessionLocal, DKIMRecord, DKIMSelector, utcnow_naive
 from dkim import compare_and_update
 
 # Ensure DB is created BEFORE starting FastAPI and APScheduler
@@ -44,9 +47,62 @@ async def csp_header(request: Request, call_next):
 MAX_CSV_BYTES = 1_000_000
 MAX_CSV_ROWS = 5_000
 
+# Manual-check rate limiting: sliding window, max 1/hour and 6/day. In-memory
+# (single worker); resets on restart. Mutated only while holding _sweep_lock.
+RATE_PER_HOUR = 1
+RATE_PER_DAY = 6
+_manual_checks: deque = deque()
+
+# Background-sweep coordination: a manual check and the 02:00 cron must never
+# run compare_and_update() concurrently (they would race on the same rows).
+_sweep_lock = threading.Lock()
+_sweep_state = {"running": False, "started": None, "finished": None}
+
+
+def _check_rate_limit():
+    """Sliding-window limiter -> (allowed, message). Caller holds _sweep_lock."""
+    now = time.time()
+    while _manual_checks and now - _manual_checks[0] > 86400:
+        _manual_checks.popleft()
+    if sum(1 for t in _manual_checks if now - t <= 3600) >= RATE_PER_HOUR:
+        return False, "Rate limit exceeded: 1 check per hour maximum"
+    if len(_manual_checks) >= RATE_PER_DAY:
+        return False, "Rate limit exceeded: 6 checks per day maximum"
+    _manual_checks.append(now)
+    return True, "OK"
+
+
+def _begin_sweep():
+    """Mark a sweep running; returns False if one is already in progress."""
+    with _sweep_lock:
+        if _sweep_state["running"]:
+            return False
+        _sweep_state["running"] = True
+        _sweep_state["started"] = utcnow_naive().isoformat()
+        return True
+
+
+def _end_sweep():
+    with _sweep_lock:
+        _sweep_state["running"] = False
+        _sweep_state["finished"] = utcnow_naive().isoformat()
+
+
+def _cron_sweep():
+    """Scheduled 02:00 job. Runs inline (APScheduler gives it its own thread);
+    skips if a manual sweep is already running."""
+    if not _begin_sweep():
+        print("cron sweep skipped: a manual check is already running")
+        return
+    try:
+        compare_and_update()
+    finally:
+        _end_sweep()
+
+
 # Scheduler: run every day at 02:00 UTC
 scheduler = BackgroundScheduler()
-scheduler.add_job(compare_and_update, "cron", hour=2, minute=0)
+scheduler.add_job(_cron_sweep, "cron", hour=2, minute=0)
 scheduler.start()
 
 # Dependency: DB session
@@ -82,12 +138,13 @@ import io
 def export_csv(db: SessionLocal = Depends(get_db)):
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["domain", "selector", "txt", "last_checked", "changed_at", "unchanged_for", "changed"])
+    writer.writerow(["domain", "selector", "txt", "key_length", "last_checked", "changed_at", "unchanged_for", "changed"])
     for r in db.query(DKIMRecord).all():
         writer.writerow([
             r.domain,
             r.selector,
             r.txt,
+            r.key_length,
             r.last_checked.isoformat() if r.last_checked else "",
             r.changed_at.isoformat() if r.changed_at else "",
             r.unchanged_for,
@@ -96,46 +153,39 @@ def export_csv(db: SessionLocal = Depends(get_db)):
     output.seek(0)
     return StreamingResponse(output, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=dkim_records.csv"})
 
-# Rate limiter state for manual check
-# Max 1 per hour, max 6 per day
-_manual_checks = {"count": 0, "day": 0, "last_hour": 0}
-
-
-def _check_rate_limit():
-    now = datetime.utcnow()
-    today = now.day
-
-    # Reset daily counter if new day
-    if _manual_checks["day"] != today:
-        _manual_checks["count"] = 0
-        _manual_checks["day"] = today
-
-    # Reject if >6/day
-    if _manual_checks["count"] >= 6:
-        return False, "Rate limit exceeded: 6 checks per day maximum"
-
-    # Reset hourly counter if >1 hour since last check
-    if now.hour != _manual_checks["last_hour"]:
-        _manual_checks["last_hour"] = now.hour
-        _manual_checks["_hour_count"] = 0
-
-    # Reject if already used 1 this hour
-    if _manual_checks.get("_hour_count", 0) >= 1:
-        return False, "Rate limit exceeded: 1 check per hour maximum"
-
-    _manual_checks["count"] += 1
-    _manual_checks["_hour_count"] = _manual_checks.get("_hour_count", 0) + 1
-    return True, "OK"
-
-
-# API: trigger a manual check (useful for dev)
+# API: trigger a manual check. The sweep runs in a background thread so this
+# request returns immediately (the old inline call blocked the caller for the
+# whole ~1-min, 57-selector sweep). Poll GET /dkim/check/status for completion.
 @app.post("/dkim/check")
-def manual_check(db: SessionLocal = Depends(get_db)):
-    allowed, msg = _check_rate_limit()
-    if not allowed:
-        return {"status": "rate_limited", "message": msg}
-    compare_and_update()
-    return {"status": "checked", "time": datetime.utcnow()}
+def manual_check():
+    with _sweep_lock:
+        if _sweep_state["running"]:
+            return {"status": "already_running", "message": "A check is already in progress"}
+        allowed, msg = _check_rate_limit()
+        if not allowed:
+            return {"status": "rate_limited", "message": msg}
+        _sweep_state["running"] = True
+        _sweep_state["started"] = utcnow_naive().isoformat()
+        started = _sweep_state["started"]
+
+    def _body():
+        try:
+            compare_and_update()
+        finally:
+            _end_sweep()
+
+    threading.Thread(target=_body, daemon=True).start()
+    return {"status": "queued", "time": started}
+
+
+@app.get("/dkim/check/status")
+def check_status():
+    with _sweep_lock:
+        return {
+            "running": _sweep_state["running"],
+            "started": _sweep_state["started"],
+            "finished": _sweep_state["finished"],
+        }
 
 # Serve the static UI
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -157,6 +207,20 @@ def new_selector_form():
     response.headers["pragma"] = "no-cache"
     response.headers["expires"] = "0"
     return response
+
+def _sanitize_dns(value: str) -> str:
+    """Normalise a user-supplied domain/selector before validation/storage.
+
+    Drops invisible code points that survive str.strip(): the BOM (U+FEFF) and
+    other zero-width/format characters are category Cf, control chars are Cc --
+    neither is whitespace, so strip() keeps them and a copy-pasted or CSV
+    artifact BOM would otherwise contaminate a monitored name. Then trim+lower.
+    """
+    if not value:
+        return ""
+    value = "".join(ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return value.strip().lower()
+
 
 def _valid_dns_label(value: str) -> bool:
     """A DNS label as used in practice for DKIM selectors: 1-63 chars of
@@ -188,8 +252,8 @@ def _valid_selector(value: str) -> bool:
 
 def _add_selector_pair(db, domain: str, selector: str, added: list, duplicates: list, invalid: list):
     """Insert a DKIMSelector + DKIMRecord pair if not already present."""
-    domain = domain.strip().lower()
-    selector = selector.strip().lower()
+    domain = _sanitize_dns(domain)
+    selector = _sanitize_dns(selector)
     if not domain or not selector:
         return
     if not _valid_domain(domain) or not _valid_selector(selector):
@@ -201,7 +265,7 @@ def _add_selector_pair(db, domain: str, selector: str, added: list, duplicates: 
         return
     new_sel = DKIMSelector(domain=domain, selector=selector)
     db.add(new_sel)
-    new_rec = DKIMRecord(domain=domain, selector=selector, txt='', last_checked=datetime.utcnow(), unchanged_for=0, changed=False)
+    new_rec = DKIMRecord(domain=domain, selector=selector, txt='', last_checked=utcnow_naive(), unchanged_for=0, changed=False)
     db.add(new_rec)
     added.append(f"{domain}::{selector}")
 
@@ -250,8 +314,8 @@ async def add_selector(
     # Single form path
     if not domain or not selector:
         return {"status": "error", "message": "Domain and Selector are required if no CSV is provided"}
-    clean_domain = domain.strip().lower()
-    clean_selector = selector.strip().lower()
+    clean_domain = _sanitize_dns(domain)
+    clean_selector = _sanitize_dns(selector)
     if not _valid_domain(clean_domain) or not _valid_selector(clean_selector):
         return {"status": "error", "message": "Invalid domain or selector (letters, digits, hyphens, underscores and dots only)"}
     added = []
@@ -299,8 +363,8 @@ def update_selector(domain: str, selector: str, body: SelectorUpdate, db: Sessio
     sel = db.query(DKIMSelector).filter_by(domain=domain, selector=selector).first()
     if not sel:
         return {"status": "not_found"}
-    new_domain = (body.domain or sel.domain).strip().lower()
-    new_selector = (body.selector or sel.selector).strip().lower()
+    new_domain = _sanitize_dns(body.domain or sel.domain)
+    new_selector = _sanitize_dns(body.selector or sel.selector)
     if not _valid_domain(new_domain) or not _valid_selector(new_selector):
         return {"status": "error", "message": "Invalid domain or selector"}
     # Reject a rename that would collide with an existing pair
