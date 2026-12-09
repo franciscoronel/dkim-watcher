@@ -1,11 +1,36 @@
 # dkim.py
 
+import os
 import dns.resolver
 import time
 from datetime import datetime
 from models import SessionLocal, DKIMRecord, DKIMSelector
 import re
 import base64
+
+# DNS resolver configuration.
+# DKIM_DNS_SERVERS (comma-separated IPs) pins lookups to specific nameservers;
+# when unset, dnspython uses the system resolver (/etc/resolv.conf). Pinning
+# gives deterministic, redundant lookups and sidesteps flaky upstream paths
+# (e.g. a router that intermittently times out on _domainkey queries).
+DNS_TIMEOUT = float(os.environ.get("DKIM_DNS_TIMEOUT", "5"))
+DNS_LIFETIME = float(os.environ.get("DKIM_DNS_LIFETIME", "10"))
+
+
+def _resolver() -> dns.resolver.Resolver:
+    r = dns.resolver.Resolver()
+    servers = os.environ.get("DKIM_DNS_SERVERS", "").strip()
+    if servers:
+        r.nameservers = [s.strip() for s in servers.split(",") if s.strip()]
+    r.timeout = DNS_TIMEOUT
+    r.lifetime = DNS_LIFETIME
+    return r
+
+
+class DNSTransientError(Exception):
+    """DNS lookup failed transiently (timeout, SERVFAIL, network). Distinct
+    from NXDOMAIN/NoAnswer (record genuinely absent): callers skip the update
+    on this so a blip never corrupts a healthy record into Changed/Missing."""
 
 def get_key_length(txt_record: str) -> int | None:
     if not txt_record:
@@ -30,15 +55,23 @@ def get_key_length(txt_record: str) -> int | None:
         return None
 
 def fetch_txt(domain: str, selector: str) -> str | None:
+    """Resolve selector._domainkey.domain (TXT).
+
+    Returns the joined TXT value, or None when the record genuinely does not
+    exist (NXDOMAIN / NoAnswer). Raises DNSTransientError on any other failure
+    so the caller skips instead of overwriting a good record."""
     name = f"{selector}._domainkey.{domain}"
     try:
-        answers = dns.resolver.resolve(name, "TXT")
+        answers = _resolver().resolve(name, "TXT")
         return "".join([txt.to_text().strip('"') for txt in answers])
-    except Exception:
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         return None
+    except Exception as exc:
+        raise DNSTransientError(f"{name}: {type(exc).__name__}: {exc}") from exc
 
 def compare_and_update():
     db = SessionLocal()
+    skipped = 0
     try:
         # Load monitored selectors on-demand during function execution
         monitored = [
@@ -48,7 +81,14 @@ def compare_and_update():
 
         for item in monitored:
             domain, selector = item["domain"], item["selector"]
-            new_txt = fetch_txt(domain, selector)
+            try:
+                new_txt = fetch_txt(domain, selector)
+            except DNSTransientError:
+                # Transient resolver failure: leave the stored record exactly
+                # as it was (no txt/changed/last_checked overwrite). Skip this
+                # round; the run summary reports the count.
+                skipped += 1
+                continue
 
             # Calculate key length if we have a new TXT record
             key_length = get_key_length(new_txt) if new_txt else None
@@ -87,5 +127,8 @@ def compare_and_update():
             time.sleep(1)
 
         db.commit()
+        if skipped:
+            print(f"compare_and_update: skipped {skipped} selector(s) due to "
+                  f"transient DNS errors (records left unchanged)")
     finally:
         db.close()
