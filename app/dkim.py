@@ -34,8 +34,14 @@ class DNSTransientError(Exception):
 def get_key_length(txt_record: str) -> int | None:
     if not txt_record:
         return None
-    # Grab everything after p= (handles split TXT records with quotes/spaces)
-    match = re.search(r'p=\s*([A-Za-z0-9+/=]+)', txt_record)
+    # TXT string boundaries are NOT part of the key value (RFC 6376): a key
+    # longer than the 255-char DNS string limit is split across TXT strings,
+    # and dnspython's to_text() join leaves quote artifacts (" ") between the
+    # chunks. Strip whitespace/quotes first so chunked keys reconstruct intact
+    # — a char-class match alone truncates at the first artifact (NULL).
+    cleaned = re.sub(r'[\s"\']', '', txt_record)
+    # Grab everything after p= up to the next tag or end of record
+    match = re.search(r'p=([A-Za-z0-9+/=]+)', cleaned)
     if not match:
         return None
     # Strip everything except base64 characters
